@@ -445,6 +445,7 @@ class SSEContext {
       // the handler set via reply.code() (stored on raw.statusCode), then
       // 200 as the final fallback.
       this.reply.raw.writeHead(statusCode ?? this.reply.raw.statusCode ?? 200)
+      this.reply.raw.flushHeaders()
       this.#headersSent = true
 
       // Start the heartbeat only once the response is committed as SSE.
