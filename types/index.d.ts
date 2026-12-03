@@ -42,6 +42,8 @@ export type SSERouteKind = 'only' | 'dual' | 'manual'
 export type SSERouteOptions = boolean | SSERouteKind | {
   kind?: SSERouteKind
   heartbeat?: boolean
+  maxDuration?: number
+  maxDurationMessage?: SSEMessage | string
   serializer?: (data: any) => string
 }
 
@@ -52,6 +54,18 @@ export interface SSEPluginOptions {
    * @default 30000
    */
   heartbeatInterval?: number
+
+  /**
+   * Closes a connection this many milliseconds after it is committed as SSE.
+   * Set to 0 to disable
+   * @default 0
+   */
+  maxDuration?: number
+
+  /**
+   * Message sent just before a connection is closed by `maxDuration`
+   */
+  maxDurationMessage?: SSEMessage | string
 
   /**
    * Default serializer for data payloads

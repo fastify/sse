@@ -333,6 +333,9 @@ class SSEContext {
     this.#headersSent = false
     this.heartbeatTimer = null
     this.heartbeatInterval = options.heartbeatInterval
+    this.maxDurationTimer = null
+    this.maxDuration = options.maxDuration
+    this.maxDurationMessage = options.maxDurationMessage
     this.closeCallbacks = []
     this.serializer = options.serializer
 
@@ -463,7 +466,19 @@ class SSEContext {
       if (this.heartbeatInterval > 0) {
         this.startHeartbeat(this.heartbeatInterval)
       }
+      if (this.maxDuration > 0) {
+        this.maxDurationTimer = setTimeout(() => this.#endAtMaxDuration(), this.maxDuration)
+        this.maxDurationTimer.unref()
+      }
     }
+  }
+
+  #endAtMaxDuration () {
+    this.maxDurationTimer = null
+    if (this.maxDurationMessage !== undefined) {
+      this.reply.raw.write(formatSSEMessage(this.maxDurationMessage, this.serializer))
+    }
+    this.close()
   }
 
   /**
@@ -620,6 +635,10 @@ class SSEContext {
    */
   cleanup () {
     this.stopHeartbeat()
+    if (this.maxDurationTimer) {
+      clearTimeout(this.maxDurationTimer)
+      this.maxDurationTimer = null
+    }
 
     // Call all close callbacks
     for (const callback of this.closeCallbacks) {
@@ -661,6 +680,8 @@ class SSEContext {
 async function fastifySSE (fastify, opts) {
   const {
     heartbeatInterval = 30000,
+    maxDuration = 0,
+    maxDurationMessage,
     serializer = JSON.stringify
   } = opts
 
@@ -724,6 +745,8 @@ async function fastifySSE (fastify, opts) {
         reply,
         lastEventId: request.headers['last-event-id'],
         heartbeatInterval: sseOptions.heartbeat !== false ? heartbeatInterval : 0,
+        maxDuration: sseOptions.maxDuration ?? maxDuration,
+        maxDurationMessage: sseOptions.maxDurationMessage ?? maxDurationMessage,
         serializer: sseOptions.serializer || serializer
       })
 
