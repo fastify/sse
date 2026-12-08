@@ -253,6 +253,7 @@ fastify.get('/events', { sse: true }, async (request, reply) => {
 
 - `reply.sse.lastEventId`: Client's last received event ID (string | null)
 - `reply.sse.isConnected`: Connection status (boolean)
+- `reply.sse.signal`: Lazily created AbortSignal that aborts when the SSE context closes. It is already aborted if first accessed after closure.
 - `reply.sse.shouldKeepAlive`: Whether connection should be kept alive after handler completion (boolean)
 
 #### Methods

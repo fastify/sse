@@ -381,3 +381,96 @@ test('cleans up when handlers fail with and without keepAlive', async (t) => {
   assert.match(keptResponse.body, /kept handler failed/)
   assert.strictEqual(keptContext.isConnected, false)
 })
+
+test('SSE signal is stable and aborts on explicit close', async (t) => {
+  const app = await buildApp(t, { heartbeatInterval: 0 })
+  let aborts = 0
+  let signal
+
+  app.get('/events', { sse: 'only' }, async (request, reply) => {
+    signal = reply.sse.signal
+    assert.ok(signal instanceof AbortSignal)
+    assert.strictEqual(reply.sse.signal, signal)
+    assert.strictEqual(signal.aborted, false)
+    signal.addEventListener('abort', () => { aborts++ })
+
+    reply.sse.close()
+    reply.sse.close()
+    assert.strictEqual(signal.aborted, true)
+    assert.strictEqual(reply.sse.signal, signal)
+  })
+
+  const response = await app.inject('/events')
+  assert.strictEqual(response.statusCode, 200)
+  assert.strictEqual(aborts, 1)
+})
+
+test('SSE signal is aborted when first accessed after closure', async (t) => {
+  const app = await buildApp(t, { heartbeatInterval: 0 })
+  let context
+
+  app.get('/events', { sse: 'only' }, async (request, reply) => {
+    context = reply.sse
+    await context.send({ data: 'event' })
+  })
+
+  const response = await app.inject('/events')
+  assert.strictEqual(response.statusCode, 200)
+  assert.strictEqual(context.isConnected, false)
+  assert.strictEqual(context.signal.aborted, true)
+  assert.strictEqual(context.signal, context.signal)
+})
+
+test('SSE signal aborts when the handler finishes', async (t) => {
+  const app = await buildApp(t, { heartbeatInterval: 0 })
+  let signal
+
+  app.get('/events', { sse: 'only' }, async (request, reply) => {
+    signal = reply.sse.signal
+    await reply.sse.send({ data: 'event' })
+    assert.strictEqual(signal.aborted, false)
+  })
+
+  const response = await app.inject('/events')
+  assert.strictEqual(response.statusCode, 200)
+  assert.strictEqual(signal.aborted, true)
+})
+
+test('SSE signal remains active while the context is kept alive', async (t) => {
+  const app = await buildApp(t, { heartbeatInterval: 0 })
+  let signal
+  let abortedBeforeClose
+
+  app.get('/events', { sse: 'only' }, async (request, reply) => {
+    signal = reply.sse.signal
+    reply.sse.keepAlive()
+    await reply.sse.send({ data: 'event' })
+    setImmediate(() => {
+      abortedBeforeClose = signal.aborted
+      reply.sse.close()
+    })
+  })
+
+  const response = await app.inject('/events')
+  assert.strictEqual(response.statusCode, 200)
+  assert.strictEqual(abortedBeforeClose, false)
+  assert.strictEqual(signal.aborted, true)
+})
+
+test('SSE signal is aborted on raw response closure', async (t) => {
+  const app = await buildApp(t, { heartbeatInterval: 0 })
+  let signal
+  let closeCalls = 0
+
+  app.get('/events', { sse: 'manual' }, async (request, reply) => {
+    signal = reply.sse.signal
+    reply.sse.keepAlive()
+    reply.sse.onClose(() => { closeCalls++ })
+    return { status: 'done' }
+  })
+
+  const response = await app.inject('/events')
+  assert.strictEqual(response.statusCode, 200)
+  assert.strictEqual(signal.aborted, true)
+  assert.strictEqual(closeCalls, 1)
+})
