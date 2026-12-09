@@ -385,6 +385,7 @@ test('cleans up when handlers fail with and without keepAlive', async (t) => {
 test('SSE signal is stable and aborts on explicit close', async (t) => {
   const app = await buildApp(t, { heartbeatInterval: 0 })
   let aborts = 0
+  const events = []
   let signal
 
   app.get('/events', { sse: 'only' }, async (request, reply) => {
@@ -392,7 +393,11 @@ test('SSE signal is stable and aborts on explicit close', async (t) => {
     assert.ok(signal instanceof AbortSignal)
     assert.strictEqual(reply.sse.signal, signal)
     assert.strictEqual(signal.aborted, false)
-    signal.addEventListener('abort', () => { aborts++ })
+    signal.addEventListener('abort', () => {
+      aborts++
+      events.push('abort')
+    })
+    reply.sse.onClose(() => { events.push('close') })
 
     reply.sse.close()
     reply.sse.close()
@@ -403,6 +408,7 @@ test('SSE signal is stable and aborts on explicit close', async (t) => {
   const response = await app.inject('/events')
   assert.strictEqual(response.statusCode, 200)
   assert.strictEqual(aborts, 1)
+  assert.deepStrictEqual(events, ['abort', 'close'])
 })
 
 test('SSE signal is aborted when first accessed after closure', async (t) => {
