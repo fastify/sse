@@ -131,6 +131,11 @@ export interface SSEReplyInterface {
   readonly isConnected: boolean
 
   /**
+   * Signal that aborts when the SSE context closes, created on first access
+   */
+  readonly signal: AbortSignal
+
+  /**
    * Check if the connection should be kept alive after handler completion
    */
   readonly shouldKeepAlive: boolean

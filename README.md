@@ -253,7 +253,13 @@ fastify.get('/events', { sse: true }, async (request, reply) => {
 
 - `reply.sse.lastEventId`: Client's last received event ID (string | null)
 - `reply.sse.isConnected`: Connection status (boolean)
+- `reply.sse.signal`: Lazily created AbortSignal that aborts when the SSE context closes. It is already aborted if first accessed after closure.
 - `reply.sse.shouldKeepAlive`: Whether connection should be kept alive after handler completion (boolean)
+
+The signal aborts before registered `onClose` callbacks run. Unlike `onClose`
+callbacks, errors thrown by abort event listeners are not caught and logged by
+the plugin; they follow Node.js's standard `AbortSignal` error handling and may
+surface as uncaught exceptions.
 
 #### Methods
 
