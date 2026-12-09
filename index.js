@@ -664,8 +664,21 @@ class SSEContext {
 async function fastifySSE (fastify, opts) {
   const {
     heartbeatInterval = 30000,
-    serializer = JSON.stringify
+    serializer = JSON.stringify,
+    closeOnShutdown = false
   } = opts
+
+  const activeContexts = closeOnShutdown ? new Set() : null
+
+  if (activeContexts) {
+    fastify.addHook('preClose', (done) => {
+      for (const context of activeContexts) {
+        context.close()
+      }
+      activeContexts.clear()
+      done()
+    })
+  }
 
   // Add route-level SSE handler
   fastify.addHook('onRoute', (routeOptions) => {
@@ -732,6 +745,13 @@ async function fastifySSE (fastify, opts) {
 
       // Store context on reply
       reply.sse = context
+
+      if (activeContexts) {
+        activeContexts.add(context)
+        context.onClose(() => {
+          activeContexts.delete(context)
+        })
+      }
 
       let res
       try {
