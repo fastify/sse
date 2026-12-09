@@ -11,13 +11,9 @@ test('should not send the Connection header over HTTP/2', async (t) => {
   const warnings = []
   const onWarning = (warning) => warnings.push(warning)
   process.on('warning', onWarning)
+  t.after(() => process.off('warning', onWarning))
 
   const fastify = Fastify({ logger: false, http2: true })
-
-  t.after(async () => {
-    process.off('warning', onWarning)
-    await fastify.close()
-  })
 
   await fastify.register(fastifySSE)
 
@@ -28,7 +24,10 @@ test('should not send the Connection header over HTTP/2', async (t) => {
   await fastify.listen({ port: 0 })
 
   const client = connect(`http://localhost:${fastify.server.address().port}`)
-  t.after(() => client.close())
+  t.after(async () => {
+    client.close()
+    await fastify.close()
+  })
 
   const stream = client.request({ ':path': '/events', accept: 'text/event-stream' })
   stream.setEncoding('utf8')
