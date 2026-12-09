@@ -381,3 +381,165 @@ test('cleans up when handlers fail with and without keepAlive', async (t) => {
   assert.match(keptResponse.body, /kept handler failed/)
   assert.strictEqual(keptContext.isConnected, false)
 })
+
+test('closeOnShutdown defaults to false and leaves keepAlive connections open on close', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0 })
+
+  let context
+  let onCloseCalled = false
+  let readyResolve
+  const ready = new Promise((resolve) => { readyResolve = resolve })
+
+  app.get('/events', { sse: 'only' }, async (_request, reply) => {
+    context = reply.sse
+    reply.sse.keepAlive()
+    reply.sse.onClose(() => {
+      onCloseCalled = true
+    })
+    await reply.sse.send({ data: 'connected' })
+    readyResolve()
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const controller = new AbortController()
+  const responsePromise = fetch(`http://127.0.0.1:${port}/events`, {
+    signal: controller.signal
+  })
+  await ready
+  const response = await responsePromise
+  assert.strictEqual(response.status, 200)
+
+  const closePromise = app.close()
+  const raceResult = await Promise.race([
+    closePromise.then(() => 'closed'),
+    sleep(50).then(() => 'pending')
+  ])
+
+  assert.strictEqual(raceResult, 'pending')
+  assert.strictEqual(onCloseCalled, false)
+  assert.strictEqual(context.isConnected, true)
+
+  context.close()
+  controller.abort()
+  await closePromise
+})
+
+test('closeOnShutdown closes multiple keepAlive SSE contexts on fastify.close()', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  const contexts = []
+  let closedCallbacks = 0
+
+  app.get('/events', { sse: 'only' }, async (_request, reply) => {
+    contexts.push(reply.sse)
+    reply.sse.keepAlive()
+    reply.sse.onClose(() => {
+      closedCallbacks++
+    })
+    await reply.sse.send({ data: 'connected' })
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const res1 = await fetch(`http://127.0.0.1:${port}/events`)
+  const res2 = await fetch(`http://127.0.0.1:${port}/events`)
+  assert.strictEqual(res1.status, 200)
+  assert.strictEqual(res2.status, 200)
+  assert.strictEqual(contexts.length, 2)
+
+  await app.close()
+
+  assert.strictEqual(closedCallbacks, 2)
+  assert.strictEqual(contexts[0].isConnected, false)
+  assert.strictEqual(contexts[1].isConnected, false)
+
+  await res1.text()
+  await res2.text()
+})
+
+test('closeOnShutdown terminates active async generator SSE producers on fastify.close()', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let generatorCleanedUp = false
+  let firstChunkSent
+  let handlerSettled
+  const ready = new Promise((resolve) => { firstChunkSent = resolve })
+  const settled = new Promise((resolve) => { handlerSettled = resolve })
+
+  app.get('/stream', { sse: 'only' }, async (_request, reply) => {
+    const ac = new AbortController()
+    reply.sse.onClose(() => {
+      ac.abort()
+    })
+
+    async function * events () {
+      try {
+        yield { data: 'first' }
+        firstChunkSent()
+        while (!ac.signal.aborted) {
+          await sleep(10000, undefined, { signal: ac.signal })
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') throw err
+      } finally {
+        generatorCleanedUp = true
+      }
+    }
+
+    try {
+      await reply.sse.send(events())
+    } finally {
+      handlerSettled()
+    }
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const res = await fetch(`http://127.0.0.1:${port}/stream`)
+  await ready
+  assert.strictEqual(res.status, 200)
+
+  await app.close()
+  await settled
+
+  assert.strictEqual(generatorCleanedUp, true)
+  const body = await res.text()
+  assert.match(body, /data: "first"/)
+})
+
+test('closeOnShutdown handles naturally completed and already-closed contexts safely', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let naturalContext
+  let manualContext
+
+  app.get('/natural', { sse: 'only' }, async (_request, reply) => {
+    naturalContext = reply.sse
+    await reply.sse.send({ data: 'done' })
+  })
+
+  app.get('/manual-close', { sse: 'only' }, async (_request, reply) => {
+    manualContext = reply.sse
+    reply.sse.keepAlive()
+    await reply.sse.send({ data: 'bye' })
+    reply.sse.close()
+  })
+
+  const res1 = await app.inject({ url: '/natural' })
+  const res2 = await app.inject({ url: '/manual-close' })
+
+  assert.strictEqual(res1.statusCode, 200)
+  assert.strictEqual(res2.statusCode, 200)
+  assert.strictEqual(naturalContext.isConnected, false)
+  assert.strictEqual(manualContext.isConnected, false)
+
+  await app.close()
+})
