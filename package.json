@@ -1,6 +1,6 @@
 {
   "name": "@fastify/sse",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Server-Sent Events plugin for Fastify",
   "main": "index.js",
   "types": "types/index.d.ts",

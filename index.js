@@ -317,6 +317,19 @@ function createSSETransformStream (options = {}) {
 }
 
 /**
+ * Calls a connection close callback, logging its error instead of throwing
+ * @param {Function} callback - The close callback
+ */
+function runCloseCallback (callback) {
+  try {
+    callback()
+  } catch (error) {
+    // Log error but don't throw
+    console.error('Error in SSE close callback:', error)
+  }
+}
+
+/**
  * SSE Context class for managing connection state
  */
 class SSEContext {
@@ -329,7 +342,9 @@ class SSEContext {
   constructor (options) {
     this.reply = options.reply
     this.#lastEventId = options.lastEventId || null
-    this.#isConnected = true
+    // The client may have gone before the handler ran (for example while an
+    // async hook was running), in which case 'close' has already fired
+    this.#isConnected = !this.reply.raw.destroyed
     this.#keepAlive = false
     this.#headersSent = false
     this.heartbeatTimer = null
@@ -420,9 +435,14 @@ class SSEContext {
 
   /**
    * Registers a callback to be called when the connection closes.
+   * If the connection is already closed, the callback runs on the next tick.
    * @param {Function} callback - Function to call on connection close
    */
   onClose (callback) {
+    if (!this.#isConnected) {
+      process.nextTick(runCloseCallback, callback)
+      return
+    }
     this.closeCallbacks.push(callback)
   }
 
@@ -472,6 +492,7 @@ class SSEContext {
       // the handler set via reply.code() (stored on raw.statusCode), then
       // 200 as the final fallback.
       this.reply.raw.writeHead(statusCode ?? this.reply.raw.statusCode ?? 200)
+      this.reply.raw.flushHeaders()
       this.#headersSent = true
 
       // Start the heartbeat only once the response is committed as SSE.
@@ -582,13 +603,19 @@ class SSEContext {
         resolve()
       } else {
         // Handle backpressure
-        const onDrain = () => {
+        const removeListeners = () => {
+          this.reply.raw.off('drain', onDrain)
           this.reply.raw.off('error', onError)
+          this.reply.raw.off('close', onClose)
+        }
+
+        const onDrain = () => {
+          removeListeners()
           resolve()
         }
 
         const onError = (err) => {
-          this.reply.raw.off('drain', onDrain)
+          removeListeners()
           // Handle all errors gracefully - client disconnection is normal
           this.#isConnected = false
           this.cleanup()
@@ -596,8 +623,16 @@ class SSEContext {
           resolve() // Resolve instead of reject for graceful handling
         }
 
+        // A socket can close without emitting drain or error (half-close, peer gone),
+        // which would otherwise leave this write pending forever
+        const onClose = () => {
+          removeListeners()
+          resolve()
+        }
+
         this.reply.raw.once('drain', onDrain)
         this.reply.raw.once('error', onError)
+        this.reply.raw.once('close', onClose)
       }
     })
   }
@@ -643,12 +678,7 @@ class SSEContext {
 
     // Call all close callbacks
     for (const callback of this.closeCallbacks) {
-      try {
-        callback()
-      } catch (error) {
-        // Log error but don't throw
-        console.error('Error in SSE close callback:', error)
-      }
+      runCloseCallback(callback)
     }
 
     this.closeCallbacks = []
@@ -762,9 +792,15 @@ async function fastifySSE (fastify, opts) {
 
       if (!context.shouldKeepAlive) {
         context.close()
+        return res
       }
 
-      return res
+      if (context.isConnected) {
+        context.sendHeaders()
+        if (request.routeOptions.handlerTimeout > 0) {
+          reply.hijack()
+        }
+      }
     }
   })
 }

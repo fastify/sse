@@ -261,3 +261,37 @@ test('reply.sse.sendHeaders() should work with keepAlive()', async (t) => {
   const body = response.body
   assert.ok(body.includes('data: "delayed message"'))
 })
+
+test('reply.sse.sendHeaders() calls flushHeaders to flush headers immediately', async (t) => {
+  const fastify = Fastify({ logger: false })
+
+  t.after(async () => {
+    await fastify.close()
+  })
+
+  await fastify.register(fastifySSE)
+
+  let flushHeadersCalled = false
+  fastify.get('/events-flush', { sse: true }, async (request, reply) => {
+    const originalFlushHeaders = reply.raw.flushHeaders.bind(reply.raw)
+    reply.raw.flushHeaders = () => {
+      flushHeadersCalled = true
+      return originalFlushHeaders()
+    }
+
+    reply.sse.sendHeaders()
+    assert.strictEqual(flushHeadersCalled, true)
+    await reply.sse.send({ data: 'flushed' })
+  })
+
+  const response = await fastify.inject({
+    method: 'GET',
+    url: '/events-flush',
+    headers: {
+      accept: 'text/event-stream'
+    }
+  })
+
+  assert.strictEqual(response.statusCode, 200)
+  assert.strictEqual(flushHeadersCalled, true)
+})
