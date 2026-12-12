@@ -235,6 +235,14 @@ function resolveSSEConfig (sseField) {
 
 const MISSING_SSE_ERROR_PATTERN = /Cannot read prop(?:erties)? of undefined.*'(?:send|stream|keepAlive|close|sendHeaders|replay|onClose)'/
 
+// CRLF, CR and LF all end a line in an event stream
+const LINE_BREAK = /\r\n|\r|\n/
+
+// A line break would end the id or event field and start a new one
+function toSingleLine (value) {
+  return String(value).replace(/[\r\n]/g, '')
+}
+
 /**
  * Format an SSE message according to the specification
  * @param {Object|string|Buffer} message - The message to format
@@ -246,35 +254,35 @@ function formatSSEMessage (message, serializer) {
 
   if (typeof message === 'string') {
     // Plain string message
-    for (const line of message.split('\n')) {
+    for (const line of message.split(LINE_BREAK)) {
       payload += `data: ${line}\n`
     }
   } else if (Buffer.isBuffer(message)) {
     // Buffer message
     const str = message.toString('utf-8')
-    for (const line of str.split('\n')) {
+    for (const line of str.split(LINE_BREAK)) {
       payload += `data: ${line}\n`
     }
   } else {
     // SSEMessage object
     if (message.id) {
-      payload += `id: ${message.id}\n`
+      payload += `id: ${toSingleLine(message.id)}\n`
     }
 
     if (message.event) {
-      payload += `event: ${message.event}\n`
+      payload += `event: ${toSingleLine(message.event)}\n`
     }
 
     if (message.data !== undefined) {
       // Always serialize the data to ensure consistent format
       const dataStr = serializer(message.data)
 
-      for (const line of dataStr.split('\n')) {
+      for (const line of dataStr.split(LINE_BREAK)) {
         payload += `data: ${line}\n`
       }
     }
 
-    if (message.retry) {
+    if (Number.isInteger(message.retry) && message.retry > 0) {
       payload += `retry: ${message.retry}\n`
     }
   }
@@ -309,6 +317,19 @@ function createSSETransformStream (options = {}) {
 }
 
 /**
+ * Calls a connection close callback, logging its error instead of throwing
+ * @param {Function} callback - The close callback
+ */
+function runCloseCallback (callback) {
+  try {
+    callback()
+  } catch (error) {
+    // Log error but don't throw
+    console.error('Error in SSE close callback:', error)
+  }
+}
+
+/**
  * SSE Context class for managing connection state
  */
 class SSEContext {
@@ -320,7 +341,9 @@ class SSEContext {
   constructor (options) {
     this.reply = options.reply
     this.#lastEventId = options.lastEventId || null
-    this.#isConnected = true
+    // The client may have gone before the handler ran (for example while an
+    // async hook was running), in which case 'close' has already fired
+    this.#isConnected = !this.reply.raw.destroyed
     this.#keepAlive = false
     this.#headersSent = false
     this.heartbeatTimer = null
@@ -396,9 +419,14 @@ class SSEContext {
 
   /**
    * Registers a callback to be called when the connection closes.
+   * If the connection is already closed, the callback runs on the next tick.
    * @param {Function} callback - Function to call on connection close
    */
   onClose (callback) {
+    if (!this.#isConnected) {
+      process.nextTick(runCloseCallback, callback)
+      return
+    }
     this.closeCallbacks.push(callback)
   }
 
@@ -432,7 +460,10 @@ class SSEContext {
     if (!this.#headersSent) {
       this.reply.raw.setHeader('Content-Type', 'text/event-stream')
       this.reply.raw.setHeader('Cache-Control', 'no-cache')
-      this.reply.raw.setHeader('Connection', 'keep-alive')
+      // HTTP/2 forbids connection-specific headers (RFC 9113, section 8.2.2)
+      if (this.reply.request.raw.httpVersionMajor < 2) {
+        this.reply.raw.setHeader('Connection', 'keep-alive')
+      }
       this.reply.raw.setHeader('X-Accel-Buffering', 'no') // Disable Nginx buffering
 
       // Transfer headers set via reply.header() to the raw response
@@ -616,12 +647,7 @@ class SSEContext {
 
     // Call all close callbacks
     for (const callback of this.closeCallbacks) {
-      try {
-        callback()
-      } catch (error) {
-        // Log error but don't throw
-        console.error('Error in SSE close callback:', error)
-      }
+      runCloseCallback(callback)
     }
 
     this.closeCallbacks = []
