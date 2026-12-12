@@ -218,6 +218,8 @@ fastify.get('/live', { sse: true }, async (request, reply) => {
 })
 ```
 
+> **Note:** On routes configured with `handlerTimeout`, `keepAlive()` hijacks the reply so that Fastify does not destroy the active stream when the timeout expires. In hijacked mode, Fastify removes the listener that aborts `request.signal` on disconnect, so use `reply.sse.onClose()` to clean up subscriptions and background timers when clients disconnect.
+
 ### Message Replay
 
 Handle client reconnections with `Last-Event-ID`:
@@ -262,7 +264,7 @@ fastify.get('/events', { sse: true }, async (request, reply) => {
 - `reply.sse.keepAlive()`: Prevent connection from auto-closing after handler returns
 - `reply.sse.close()`: Manually close the connection
 - `reply.sse.replay(callback)`: Handle message replay using Last-Event-ID
-- `reply.sse.onClose(callback)`: Register callback for when connection closes
+- `reply.sse.onClose(callback)`: Register callback for when connection closes (if it is already closed, the callback runs on the next tick)
 - `reply.sse.sendHeaders(statusCode?)`: Manually send headers (called automatically on first write)
 
 ### Custom Response Status Code
