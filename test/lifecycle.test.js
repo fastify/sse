@@ -870,9 +870,13 @@ test('closeOnShutdown closes HTTP/2 SSE contexts without sending Connection head
   const entered = new Promise((resolve) => { handlerEntered = resolve })
   let releaseHandler
   const holdHandler = new Promise((resolve) => { releaseHandler = resolve })
+  let client = null
+  let stream = null
 
   t.after(async () => {
     releaseHandler()
+    if (stream && !stream.destroyed) stream.destroy()
+    if (client && !client.destroyed) client.destroy()
     await app.close()
   })
 
@@ -882,19 +886,22 @@ test('closeOnShutdown closes HTTP/2 SSE contexts without sending Connection head
   })
 
   await app.listen({ port: 0, host: '127.0.0.1' })
-  const client = connect(`http://127.0.0.1:${app.server.address().port}`)
-  t.after(() => client.close())
+  client = connect(`http://127.0.0.1:${app.server.address().port}`)
 
-  const stream = client.request({ ':path': '/events', accept: 'text/event-stream' })
+  stream = client.request({ ':path': '/events', accept: 'text/event-stream' })
+  const responsePromise = once(stream, 'response')
+  const endPromise = once(stream, 'end')
+  stream.resume()
   await entered
 
   const closePromise = app.close()
-  const [headers] = await once(stream, 'response')
-  stream.resume()
-  await once(stream, 'end')
+  const [headers] = await responsePromise
+  assert.strictEqual(await raceClose(endPromise), 'closed')
+
+  client.close()
+  assert.strictEqual(await raceClose(closePromise), 'closed')
 
   releaseHandler()
-  assert.strictEqual(await raceClose(closePromise), 'closed')
 
   assert.strictEqual(headers[':status'], 200)
   assert.strictEqual(headers['content-type'], 'text/event-stream')
