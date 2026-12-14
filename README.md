@@ -56,6 +56,13 @@ await fastify.register(require('@fastify/sse'), {
   // Optional: heartbeat interval in milliseconds (default: 30000)
   heartbeatInterval: 30000,
 
+  // Optional: close a connection this many milliseconds after it is
+  // committed as SSE (default: 0, never)
+  maxDuration: 0,
+
+  // Optional: message sent just before a connection is closed by maxDuration
+  maxDurationMessage: { event: 'reconnect', data: { reason: 'max-duration' } },
+
   // Optional: default serializer (default: JSON.stringify)
   serializer: (data) => JSON.stringify(data)
 })
@@ -96,6 +103,7 @@ fastify.get('/events', {
   sse: {
     kind: 'only',                // 'only' | 'dual' | 'manual' — omit for back-compat
     heartbeat: false,            // Disable heartbeat for this route
+    maxDuration: 60000,          // Override maxDuration for this route (0 turns it off)
     serializer: customSerializer // Custom serializer for this route
   }
 }, handler)

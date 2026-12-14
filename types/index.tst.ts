@@ -20,9 +20,18 @@ expect(app.register(fastifySSE, {
   serializer: (data: any) => String(data)
 })).type.toBeAssignableTo<FastifyInstance>()
 
+expect(app.register(fastifySSE, {
+  maxDuration: 600000,
+  maxDurationMessage: { event: 'reconnect', data: { reason: 'max-duration' } }
+})).type.toBeAssignableTo<FastifyInstance>()
+
 // Test invalid plugin options
 expect(app.register).type.not.toBeCallableWith(fastifySSE, {
   heartbeatInterval: 'invalid'
+})
+
+expect(app.register).type.not.toBeCallableWith(fastifySSE, {
+  maxDuration: 'invalid'
 })
 
 expect(app.register).type.not.toBeCallableWith(fastifySSE, {
@@ -42,6 +51,8 @@ app.get('/sse', { sse: true }, async (request, reply) => {
 app.get('/sse-with-options', {
   sse: {
     heartbeat: true,
+    maxDuration: 60000,
+    maxDurationMessage: 'bye',
     serializer: (data: any) => JSON.stringify(data)
   }
 }, async (request, reply) => {
