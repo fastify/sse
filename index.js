@@ -699,11 +699,30 @@ async function fastifySSE (fastify, opts) {
   } = opts
 
   const activeContexts = closeOnShutdown ? new Set() : null
+  let isClosing = false
+
+  function closeForShutdown (context) {
+    if (!context.isConnected) return
+    context.reply.hijack()
+    if (!context.reply.raw.headersSent) {
+      if (context.reply.request.raw.httpVersionMajor < 2) {
+        context.reply.header('connection', 'close')
+      }
+      context.sendHeaders()
+      context.close()
+      return
+    }
+    context.close()
+    if (!context.reply.raw.writableEnded) {
+      context.reply.raw.end()
+    }
+  }
 
   if (activeContexts) {
     fastify.addHook('preClose', (done) => {
+      isClosing = true
       for (const context of activeContexts) {
-        context.close()
+        closeForShutdown(context)
       }
       activeContexts.clear()
       done()
@@ -777,10 +796,16 @@ async function fastifySSE (fastify, opts) {
       reply.sse = context
 
       if (activeContexts) {
-        activeContexts.add(context)
-        context.onClose(() => {
-          activeContexts.delete(context)
-        })
+        if (isClosing) {
+          closeForShutdown(context)
+          return
+        }
+        if (context.isConnected) {
+          activeContexts.add(context)
+          context.onClose(() => {
+            activeContexts.delete(context)
+          })
+        }
       }
 
       let res

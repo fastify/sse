@@ -2,6 +2,10 @@
 
 const { test } = require('node:test')
 const { strict: assert } = require('node:assert')
+const { connect } = require('node:http2')
+const { once } = require('node:events')
+const { Readable, Transform } = require('node:stream')
+const { pipeline } = require('node:stream/promises')
 const Fastify = require('fastify')
 const { request } = require('undici')
 const fastifySSE = require('../index.js')
@@ -543,6 +547,400 @@ test('closeOnShutdown handles naturally completed and already-closed contexts sa
   assert.strictEqual(manualContext.isConnected, false)
 
   await app.close()
+})
+
+async function raceClose (closePromise, ms = 500) {
+  let timer
+  try {
+    return await Promise.race([
+      closePromise.then(() => 'closed'),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve('hung'), ms)
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+test('closeOnShutdown closes active SSE context before first event is sent', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let context
+  let onCloseCalled = false
+  let handlerEntered
+  const entered = new Promise((resolve) => { handlerEntered = resolve })
+  let releaseHandler
+  const holdHandler = new Promise((resolve) => { releaseHandler = resolve })
+  const ac = new AbortController()
+
+  t.after(async () => {
+    releaseHandler()
+    ac.abort()
+    await app.close()
+  })
+
+  app.get('/events', { sse: 'only' }, async (_request, reply) => {
+    context = reply.sse
+    reply.sse.onClose(() => {
+      onCloseCalled = true
+    })
+    handlerEntered()
+    await holdHandler
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const responsePromise = fetch(`http://127.0.0.1:${port}/events`, { signal: ac.signal })
+  await entered
+
+  const closePromise = app.close()
+  const result = await raceClose(closePromise)
+  assert.strictEqual(result, 'closed')
+
+  releaseHandler()
+  const response = await responsePromise
+  await response.text()
+
+  assert.strictEqual(response.status, 200)
+  assert.strictEqual(response.headers.get('content-type'), 'text/event-stream')
+  assert.strictEqual(onCloseCalled, true)
+  assert.strictEqual(context.isConnected, false)
+})
+
+test('closeOnShutdown closes SSE context created after preClose in async preHandler', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let preCloseRan
+  const afterPreClose = new Promise((resolve) => { preCloseRan = resolve })
+  app.addHook('preClose', (done) => {
+    preCloseRan()
+    done()
+  })
+
+  let preHandlerEntered
+  const inPreHandler = new Promise((resolve) => { preHandlerEntered = resolve })
+  let releasePreHandler
+  const holdPreHandler = new Promise((resolve) => { releasePreHandler = resolve })
+  let handlerInvoked = false
+  let context
+  const ac = new AbortController()
+
+  t.after(async () => {
+    releasePreHandler()
+    if (context) context.close()
+    ac.abort()
+    await app.close()
+  })
+
+  app.addHook('preHandler', async () => {
+    preHandlerEntered()
+    await holdPreHandler
+  })
+
+  app.get('/events', { sse: 'only' }, async (_request, reply) => {
+    handlerInvoked = true
+    context = reply.sse
+    reply.sse.keepAlive()
+    await reply.sse.send({ data: 'late-context' })
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const responsePromise = fetch(`http://127.0.0.1:${port}/events`, { signal: ac.signal })
+  await inPreHandler
+
+  const closePromise = app.close()
+  await afterPreClose
+  releasePreHandler()
+
+  const result = await raceClose(closePromise)
+  assert.strictEqual(result, 'closed')
+
+  const response = await responsePromise
+  await response.text()
+
+  assert.strictEqual(response.status, 200)
+  assert.strictEqual(response.headers.get('content-type'), 'text/event-stream')
+  assert.strictEqual(handlerInvoked, false)
+  assert.strictEqual(context, undefined)
+})
+
+test('closeOnShutdown skips already-disconnected requests before and during shutdown', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let preCloseRan
+  const afterPreClose = new Promise((resolve) => { preCloseRan = resolve })
+  app.addHook('preClose', (done) => {
+    preCloseRan()
+    done()
+  })
+
+  let step = 0
+  let firstInPreHandler
+  const firstEntered = new Promise((resolve) => { firstInPreHandler = resolve })
+  let releaseFirst
+  const firstHold = new Promise((resolve) => { releaseFirst = resolve })
+  let firstClosed
+
+  let secondInPreHandler
+  const secondEntered = new Promise((resolve) => { secondInPreHandler = resolve })
+  let releaseSecond
+  const secondHold = new Promise((resolve) => { releaseSecond = resolve })
+  let secondClosed
+
+  let firstContext
+  let secondContext
+  let firstHandlerDone
+  const firstFinished = new Promise((resolve) => { firstHandlerDone = resolve })
+
+  t.after(async () => {
+    releaseFirst()
+    releaseSecond()
+    await app.close()
+  })
+
+  app.addHook('preHandler', async (_request, reply) => {
+    step++
+    if (step === 1) {
+      firstClosed = new Promise((resolve) => reply.raw.once('close', resolve))
+      firstInPreHandler()
+      await firstHold
+    } else {
+      secondClosed = new Promise((resolve) => reply.raw.once('close', resolve))
+      secondInPreHandler()
+      await secondHold
+    }
+  })
+
+  app.get('/events', { sse: 'only' }, async (_request, reply) => {
+    if (firstContext === undefined) {
+      firstContext = reply.sse
+      firstHandlerDone()
+    } else {
+      secondContext = reply.sse
+    }
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const ac1 = new AbortController()
+  const req1 = fetch(`http://127.0.0.1:${port}/events`, { signal: ac1.signal }).catch(() => null)
+  await firstEntered
+  ac1.abort()
+  await req1
+  await firstClosed
+  releaseFirst()
+  await firstFinished
+
+  const ac2 = new AbortController()
+  const req2 = fetch(`http://127.0.0.1:${port}/events`, { signal: ac2.signal }).catch(() => null)
+  await secondEntered
+  ac2.abort()
+  await req2
+  await secondClosed
+
+  const closePromise = app.close()
+  await afterPreClose
+  releaseSecond()
+  assert.strictEqual(await raceClose(closePromise), 'closed')
+
+  assert.strictEqual(firstContext.isConnected, false)
+  assert.strictEqual(secondContext, undefined)
+})
+
+test('closeOnShutdown shuts down active send(readable) SSE streams cleanly', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+  t.after(() => app.close())
+
+  let streamDestroyed = false
+  let firstChunkSent
+  const ready = new Promise((resolve) => { firstChunkSent = resolve })
+
+  app.get('/readable', { sse: 'only' }, async (_request, reply) => {
+    let sent = false
+    const readable = new Readable({
+      objectMode: true,
+      read () {
+        if (!sent) {
+          sent = true
+          this.push({ data: 'from-readable' })
+          firstChunkSent()
+        }
+      },
+      destroy (_err, cb) {
+        streamDestroyed = true
+        cb()
+      }
+    })
+
+    reply.sse.onClose(() => {
+      readable.destroy()
+    })
+
+    await reply.sse.send(readable)
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const response = await fetch(`http://127.0.0.1:${port}/readable`)
+  await ready
+  assert.strictEqual(response.status, 200)
+
+  assert.strictEqual(await raceClose(app.close()), 'closed')
+  const body = await response.text()
+
+  assert.strictEqual(streamDestroyed, true)
+  assert.match(body, /data: "from-readable"/)
+})
+
+test('closeOnShutdown shuts down active reply.sse.stream() pipelines cleanly', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+  t.after(() => app.close())
+
+  let sourceDestroyed = false
+  let firstChunkSent
+  const ready = new Promise((resolve) => { firstChunkSent = resolve })
+
+  app.get('/pipeline', { sse: 'only' }, async (_request, reply) => {
+    let sent = false
+    const source = new Readable({
+      objectMode: true,
+      read () {
+        if (!sent) {
+          sent = true
+          this.push({ data: 'from-pipeline' })
+          firstChunkSent()
+        }
+      },
+      destroy (_err, cb) {
+        sourceDestroyed = true
+        cb()
+      }
+    })
+
+    const sseStream = reply.sse.stream()
+    reply.sse.onClose(() => {
+      source.destroy()
+      sseStream.destroy()
+    })
+
+    await pipeline(
+      source,
+      new Transform({
+        objectMode: true,
+        transform (chunk, _enc, cb) {
+          cb(null, chunk)
+        }
+      }),
+      sseStream,
+      reply.raw,
+      { end: false }
+    ).catch(() => {})
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const response = await fetch(`http://127.0.0.1:${port}/pipeline`)
+  await ready
+  assert.strictEqual(response.status, 200)
+
+  assert.strictEqual(await raceClose(app.close()), 'closed')
+  const body = await response.text()
+
+  assert.strictEqual(sourceDestroyed, true)
+  assert.match(body, /data: "from-pipeline"/)
+})
+
+test('closeOnShutdown closes HTTP/2 SSE contexts without sending Connection header', async (t) => {
+  const app = Fastify({ logger: false, http2: true })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let handlerEntered
+  const entered = new Promise((resolve) => { handlerEntered = resolve })
+  let releaseHandler
+  const holdHandler = new Promise((resolve) => { releaseHandler = resolve })
+
+  t.after(async () => {
+    releaseHandler()
+    await app.close()
+  })
+
+  app.get('/events', { sse: 'only' }, async () => {
+    handlerEntered()
+    await holdHandler
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const client = connect(`http://127.0.0.1:${app.server.address().port}`)
+  t.after(() => client.close())
+
+  const stream = client.request({ ':path': '/events', accept: 'text/event-stream' })
+  await entered
+
+  const closePromise = app.close()
+  const [headers] = await once(stream, 'response')
+  stream.resume()
+  await once(stream, 'end')
+
+  releaseHandler()
+  assert.strictEqual(await raceClose(closePromise), 'closed')
+
+  assert.strictEqual(headers[':status'], 200)
+  assert.strictEqual(headers['content-type'], 'text/event-stream')
+  assert.strictEqual(headers.connection, undefined)
+})
+
+test('closeOnShutdown terminates response when raw headers were sent directly before shutdown', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let handlerEntered
+  const entered = new Promise((resolve) => { handlerEntered = resolve })
+  let releaseHandler
+  const holdHandler = new Promise((resolve) => { releaseHandler = resolve })
+  let context
+  const ac = new AbortController()
+
+  t.after(async () => {
+    releaseHandler()
+    ac.abort()
+    await app.close()
+  })
+
+  app.get('/manual-raw', { sse: 'manual' }, async (_request, reply) => {
+    context = reply.sse
+    reply.raw.writeHead(200, { 'content-type': 'text/plain', connection: 'close' })
+    reply.raw.flushHeaders()
+    handlerEntered()
+    await holdHandler
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const responsePromise = fetch(`http://127.0.0.1:${port}/manual-raw`, { signal: ac.signal })
+  await entered
+
+  const closePromise = app.close()
+  assert.strictEqual(await raceClose(closePromise), 'closed')
+
+  releaseHandler()
+  const response = await responsePromise
+  await response.text()
+
+  assert.strictEqual(response.status, 200)
+  assert.strictEqual(context.isConnected, false)
 })
 
 test('keepAlive keeps connection open and sends headers without an initial write', async (t) => {
