@@ -925,9 +925,9 @@ test('closeOnShutdown terminates response when raw headers were sent directly be
     await app.close()
   })
 
-  app.get('/manual-raw', { sse: 'manual' }, async (_request, reply) => {
+  app.get('/raw-sse', { sse: 'only' }, async (_request, reply) => {
     context = reply.sse
-    reply.raw.writeHead(200, { 'content-type': 'text/plain', connection: 'close' })
+    reply.raw.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' })
     reply.raw.flushHeaders()
     handlerEntered()
     await holdHandler
@@ -936,7 +936,7 @@ test('closeOnShutdown terminates response when raw headers were sent directly be
   await app.listen({ port: 0, host: '127.0.0.1' })
   const { port } = app.server.address()
 
-  const responsePromise = fetch(`http://127.0.0.1:${port}/manual-raw`, { signal: ac.signal })
+  const responsePromise = fetch(`http://127.0.0.1:${port}/raw-sse`, { signal: ac.signal })
   await entered
 
   const closePromise = app.close()
@@ -947,7 +947,320 @@ test('closeOnShutdown terminates response when raw headers were sent directly be
   await response.text()
 
   assert.strictEqual(response.status, 200)
+  assert.strictEqual(response.headers.get('content-type'), 'text/event-stream')
   assert.strictEqual(context.isConnected, false)
+})
+
+test('closeOnShutdown lets in-flight manual route complete with JSON when SSE headers were not sent', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let preCloseRan
+  const afterPreClose = new Promise((resolve) => { preCloseRan = resolve })
+  app.addHook('preClose', (done) => {
+    preCloseRan()
+    done()
+  })
+
+  let handlerEntered
+  const entered = new Promise((resolve) => { handlerEntered = resolve })
+  let releaseHandler
+  const holdHandler = new Promise((resolve) => { releaseHandler = resolve })
+  let handlerCompleted = false
+
+  t.after(async () => {
+    releaseHandler()
+    await app.close()
+  })
+
+  app.get('/manual-json', { sse: 'manual' }, async () => {
+    handlerEntered()
+    await holdHandler
+    handlerCompleted = true
+    return { ok: true }
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const resPromise = fetch(`http://127.0.0.1:${port}/manual-json`, {
+    headers: { connection: 'close' }
+  })
+  await entered
+
+  const closePromise = app.close()
+  await afterPreClose
+  releaseHandler()
+
+  const res = await resPromise
+  const body = await res.text()
+
+  assert.strictEqual(await raceClose(closePromise), 'closed')
+  assert.strictEqual(handlerCompleted, true)
+  assert.strictEqual(res.status, 200)
+  assert.strictEqual(res.headers.get('content-type'), 'application/json; charset=utf-8')
+  assert.strictEqual(body, '{"ok":true}')
+})
+
+test('closeOnShutdown lets manual request suspended in preHandler complete with JSON', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let preCloseRan
+  const afterPreClose = new Promise((resolve) => { preCloseRan = resolve })
+  app.addHook('preClose', (done) => {
+    preCloseRan()
+    done()
+  })
+
+  let inPreHandler
+  const enteredPreHandler = new Promise((resolve) => { inPreHandler = resolve })
+  let releasePreHandler
+  const holdPreHandler = new Promise((resolve) => { releasePreHandler = resolve })
+  let handlerInvoked = false
+
+  t.after(async () => {
+    releasePreHandler()
+    await app.close()
+  })
+
+  app.addHook('preHandler', async () => {
+    inPreHandler()
+    await holdPreHandler
+  })
+
+  app.get('/manual-late-json', { sse: { kind: 'manual' } }, async () => {
+    handlerInvoked = true
+    return { ok: true }
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const resPromise = fetch(`http://127.0.0.1:${port}/manual-late-json`, {
+    headers: { connection: 'close' }
+  })
+  await enteredPreHandler
+
+  const closePromise = app.close()
+  await afterPreClose
+  releasePreHandler()
+
+  const res = await resPromise
+  const body = await res.text()
+
+  assert.strictEqual(await raceClose(closePromise), 'closed')
+  assert.strictEqual(handlerInvoked, true)
+  assert.strictEqual(res.status, 200)
+  assert.strictEqual(res.headers.get('content-type'), 'application/json; charset=utf-8')
+  assert.strictEqual(body, '{"ok":true}')
+})
+
+test('closeOnShutdown closes manual route with committed SSE headers on shutdown', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+  t.after(() => app.close())
+
+  let context
+  let onCloseCalled = false
+  let readyResolve
+  const ready = new Promise((resolve) => { readyResolve = resolve })
+
+  app.get('/manual-sse', { sse: 'manual' }, async (_request, reply) => {
+    context = reply.sse
+    reply.sse.keepAlive()
+    reply.sse.onClose(() => {
+      onCloseCalled = true
+    })
+    await reply.sse.send({ data: 'hello' })
+    readyResolve()
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const res = await fetch(`http://127.0.0.1:${port}/manual-sse`)
+  await ready
+
+  assert.strictEqual(await raceClose(app.close()), 'closed')
+  const body = await res.text()
+
+  assert.strictEqual(res.status, 200)
+  assert.strictEqual(res.headers.get('content-type'), 'text/event-stream')
+  assert.strictEqual(body, 'data: "hello"\n\n')
+  assert.strictEqual(onCloseCalled, true)
+  assert.strictEqual(context.isConnected, false)
+})
+
+test('closeOnShutdown closes manual route that initiates SSE or stream after preClose', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let preCloseRan
+  const afterPreClose = new Promise((resolve) => { preCloseRan = resolve })
+  app.addHook('preClose', (done) => {
+    preCloseRan()
+    done()
+  })
+
+  let sendEntered
+  const enteredSend = new Promise((resolve) => { sendEntered = resolve })
+  let releaseSend
+  const holdSend = new Promise((resolve) => { releaseSend = resolve })
+
+  let streamEntered
+  const enteredStream = new Promise((resolve) => { streamEntered = resolve })
+  let releaseStream
+  const holdStream = new Promise((resolve) => { releaseStream = resolve })
+
+  t.after(async () => {
+    releaseSend()
+    releaseStream()
+    await app.close()
+  })
+
+  app.get('/manual-late-send', { sse: 'manual' }, async (_request, reply) => {
+    sendEntered()
+    await holdSend
+    reply.sse.keepAlive()
+    await reply.sse.send({ data: 'late' })
+  })
+
+  app.get('/manual-late-stream', { sse: 'manual' }, async (_request, reply) => {
+    streamEntered()
+    await holdStream
+    reply.sse.keepAlive()
+    const sseStream = reply.sse.stream()
+    sseStream.pipe(reply.raw, { end: false })
+    reply.sse.onClose(() => {
+      sseStream.destroy()
+    })
+    sseStream.write({ data: 'late-stream' })
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const sendResPromise = fetch(`http://127.0.0.1:${port}/manual-late-send`)
+  const streamResPromise = fetch(`http://127.0.0.1:${port}/manual-late-stream`)
+  await Promise.all([enteredSend, enteredStream])
+
+  const closePromise = app.close()
+  await afterPreClose
+  releaseSend()
+  releaseStream()
+
+  assert.strictEqual(await raceClose(closePromise), 'closed')
+
+  const [sendRes, streamRes] = await Promise.all([sendResPromise, streamResPromise])
+  const [sendBody, streamBody] = await Promise.all([sendRes.text(), streamRes.text()])
+
+  assert.strictEqual(sendRes.status, 200)
+  assert.strictEqual(sendRes.headers.get('content-type'), 'text/event-stream')
+  assert.strictEqual(sendBody, 'data: "late"\n\n')
+  assert.strictEqual(streamRes.status, 200)
+  assert.strictEqual(streamRes.headers.get('content-type'), 'text/event-stream')
+  assert.strictEqual(streamBody, 'data: "late-stream"\n\n')
+})
+
+test('closeOnShutdown closes manual keepAlive route activated on handler completion after preClose', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let preCloseRan
+  const afterPreClose = new Promise((resolve) => { preCloseRan = resolve })
+  app.addHook('preClose', (done) => {
+    preCloseRan()
+    done()
+  })
+
+  let handlerEntered
+  const entered = new Promise((resolve) => { handlerEntered = resolve })
+  let releaseHandler
+  const holdHandler = new Promise((resolve) => { releaseHandler = resolve })
+  let onCloseCalled = false
+
+  t.after(async () => {
+    releaseHandler()
+    await app.close()
+  })
+
+  app.get('/manual-late-keepalive', { sse: 'manual' }, async (_request, reply) => {
+    reply.sse.keepAlive()
+    reply.sse.onClose(() => {
+      onCloseCalled = true
+    })
+    handlerEntered()
+    await holdHandler
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const resPromise = fetch(`http://127.0.0.1:${port}/manual-late-keepalive`)
+  await entered
+
+  const closePromise = app.close()
+  await afterPreClose
+  releaseHandler()
+
+  assert.strictEqual(await raceClose(closePromise), 'closed')
+
+  const res = await resPromise
+  await res.text()
+
+  assert.strictEqual(res.status, 200)
+  assert.strictEqual(res.headers.get('content-type'), 'text/event-stream')
+  assert.strictEqual(onCloseCalled, true)
+})
+
+test('closeOnShutdown does not terminate manual route sending ordinary raw HTTP headers', async (t) => {
+  const app = Fastify({ logger: false })
+  await app.register(fastifySSE, { heartbeatInterval: 0, closeOnShutdown: true })
+
+  let preCloseRan
+  const afterPreClose = new Promise((resolve) => { preCloseRan = resolve })
+  app.addHook('preClose', (done) => {
+    preCloseRan()
+    done()
+  })
+
+  let handlerEntered
+  const entered = new Promise((resolve) => { handlerEntered = resolve })
+  let releaseHandler
+  const holdHandler = new Promise((resolve) => { releaseHandler = resolve })
+
+  t.after(async () => {
+    releaseHandler()
+    await app.close()
+  })
+
+  app.get('/manual-raw-plain', { sse: 'manual' }, async (_request, reply) => {
+    reply.hijack()
+    reply.raw.writeHead(200, { 'content-type': 'text/plain', connection: 'close' })
+    reply.raw.flushHeaders()
+    handlerEntered()
+    await holdHandler
+    reply.raw.end('plain-ok')
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+  const { port } = app.server.address()
+
+  const resPromise = fetch(`http://127.0.0.1:${port}/manual-raw-plain`)
+  await entered
+
+  const closePromise = app.close()
+  await afterPreClose
+  releaseHandler()
+
+  const res = await resPromise
+  const body = await res.text()
+
+  assert.strictEqual(await raceClose(closePromise), 'closed')
+  assert.strictEqual(res.status, 200)
+  assert.strictEqual(res.headers.get('content-type'), 'text/plain')
+  assert.strictEqual(body, 'plain-ok')
 })
 
 test('keepAlive keeps connection open and sends headers without an initial write', async (t) => {

@@ -337,6 +337,7 @@ class SSEContext {
   #isConnected
   #keepAlive
   #headersSent
+  #onBeforeSendHeaders
 
   constructor (options) {
     this.reply = options.reply
@@ -346,6 +347,7 @@ class SSEContext {
     this.#isConnected = !this.reply.raw.destroyed
     this.#keepAlive = false
     this.#headersSent = false
+    this.#onBeforeSendHeaders = options.onBeforeSendHeaders || null
     this.heartbeatTimer = null
     this.heartbeatInterval = options.heartbeatInterval
     this.closeCallbacks = []
@@ -458,6 +460,10 @@ class SSEContext {
    */
   sendHeaders (statusCode) {
     if (!this.#headersSent) {
+      if (this.#onBeforeSendHeaders) {
+        this.#onBeforeSendHeaders(this)
+      }
+
       this.reply.raw.setHeader('Content-Type', 'text/event-stream')
       this.reply.raw.setHeader('Cache-Control', 'no-cache')
       // HTTP/2 forbids connection-specific headers (RFC 9113, section 8.2.2)
@@ -701,17 +707,40 @@ async function fastifySSE (fastify, opts) {
   const activeContexts = closeOnShutdown ? new Set() : null
   let isClosing = false
 
+  function prepareShutdownResponse (reply) {
+    reply.hijack()
+    if (reply.request.raw.httpVersionMajor < 2) {
+      reply.header('connection', 'close')
+    }
+  }
+
+  function trackContext (context) {
+    if (context.isConnected) {
+      activeContexts.add(context)
+      context.onClose(() => {
+        activeContexts.delete(context)
+      })
+    }
+  }
+
+  function handleManualActivation (context) {
+    if (isClosing) {
+      prepareShutdownResponse(context.reply)
+      queueMicrotask(() => context.close())
+      return
+    }
+    trackContext(context)
+  }
+
   function closeForShutdown (context) {
     if (!context.isConnected) return
-    context.reply.hijack()
     if (!context.reply.raw.headersSent) {
-      if (context.reply.request.raw.httpVersionMajor < 2) {
-        context.reply.header('connection', 'close')
-      }
+      prepareShutdownResponse(context.reply)
       context.sendHeaders()
       context.close()
       return
     }
+    context.reply.hijack()
     context.close()
     if (!context.reply.raw.writableEnded) {
       context.reply.raw.end()
@@ -785,27 +814,24 @@ async function fastifySSE (fastify, opts) {
       // 'manual' — skip negotiation entirely and fall through to SSE setup.
 
       // Set up SSE context. Headers are written lazily on the first send.
+      const isManual = kind === 'manual'
       const context = new SSEContext({
         reply,
         lastEventId: request.headers['last-event-id'],
         heartbeatInterval: sseOptions.heartbeat !== false ? heartbeatInterval : 0,
-        serializer: sseOptions.serializer || serializer
+        serializer: sseOptions.serializer || serializer,
+        onBeforeSendHeaders: activeContexts && isManual ? handleManualActivation : null
       })
 
       // Store context on reply
       reply.sse = context
 
-      if (activeContexts) {
+      if (activeContexts && !isManual) {
         if (isClosing) {
           closeForShutdown(context)
           return
         }
-        if (context.isConnected) {
-          activeContexts.add(context)
-          context.onClose(() => {
-            activeContexts.delete(context)
-          })
-        }
+        trackContext(context)
       }
 
       let res
