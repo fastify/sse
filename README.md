@@ -57,7 +57,10 @@ await fastify.register(require('@fastify/sse'), {
   heartbeatInterval: 30000,
 
   // Optional: default serializer (default: JSON.stringify)
-  serializer: (data) => JSON.stringify(data)
+  serializer: (data) => JSON.stringify(data),
+
+  // Optional: close active SSE contexts on fastify.close() (default: false)
+  closeOnShutdown: false
 })
 ```
 
@@ -217,6 +220,8 @@ fastify.get('/live', { sse: true }, async (request, reply) => {
   })
 })
 ```
+
+> **Note on `closeOnShutdown: true`:** When `closeOnShutdown` is enabled, `fastify.close()` closes active SSE connections and invokes registered `reply.sse.onClose()` callbacks, allowing the server to shut down without waiting for open responses. Pending async generators or subscriptions are not cancelled automatically by closing the connection; use `reply.sse.onClose()` (for example, via an `AbortController`) to abort outstanding async work cooperatively.
 
 > **Note:** On routes configured with `handlerTimeout`, `keepAlive()` hijacks the reply so that Fastify does not destroy the active stream when the timeout expires. In hijacked mode, Fastify removes the listener that aborts `request.signal` on disconnect, so use `reply.sse.onClose()` to clean up subscriptions and background timers when clients disconnect.
 
