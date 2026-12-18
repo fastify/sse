@@ -860,7 +860,7 @@ async function fastifySSE (fastify, opts) {
 }
 
 module.exports = fp(fastifySSE, {
-  fastify: '5.x',
+  fastify: '6.x',
   name: '@fastify/sse'
 })
 module.exports.default = fastifySSE
