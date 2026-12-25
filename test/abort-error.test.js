@@ -159,6 +159,39 @@ test('handles body.destroy() with streaming data', async (t) => {
   await sleep(100)
 })
 
+test('SSE signal aborts when a connected client disconnects', { timeout: 5000 }, async (t) => {
+  const app = Fastify({ logger: false })
+  t.after(() => app.close())
+
+  await app.register(require('../index.js'), { heartbeatInterval: 0 })
+
+  let signal
+  let resolveClosed
+  const closed = new Promise(resolve => { resolveClosed = resolve })
+
+  app.get('/sse', { sse: 'only' }, async (request, reply) => {
+    signal = reply.sse.signal
+    reply.sse.onClose(resolveClosed)
+    reply.sse.keepAlive()
+    await reply.sse.send({ data: 'connected' })
+  })
+
+  await app.listen({ port: 0, host: '127.0.0.1' })
+
+  const response = await request(`http://127.0.0.1:${app.server.address().port}/sse`, {
+    headers: { accept: 'text/event-stream' }
+  })
+  response.body.on('error', () => {})
+  t.after(() => response.body.destroy())
+
+  assert.strictEqual(response.statusCode, 200)
+  assert.strictEqual(signal.aborted, false)
+
+  response.body.destroy()
+  await closed
+  assert.strictEqual(signal.aborted, true)
+})
+
 test('reports a client that disconnected before the handler ran', async (t) => {
   const app = Fastify({ logger: false })
 

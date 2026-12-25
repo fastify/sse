@@ -337,6 +337,7 @@ class SSEContext {
   #isConnected
   #keepAlive
   #headersSent
+  #abortController
   #onBeforeSendHeaders
 
   constructor (options) {
@@ -383,6 +384,21 @@ class SSEContext {
    */
   get isConnected () {
     return this.#isConnected
+  }
+
+  /**
+   * Gets a signal that aborts when the SSE context closes.
+   * The controller is created only when the signal is first accessed.
+   * @returns {AbortSignal}
+   */
+  get signal () {
+    if (!this.#abortController) {
+      this.#abortController = new AbortController()
+      if (!this.#isConnected) {
+        this.#abortController.abort()
+      }
+    }
+    return this.#abortController.signal
   }
 
   /**
@@ -664,6 +680,7 @@ class SSEContext {
    */
   cleanup () {
     this.stopHeartbeat()
+    this.#abortController?.abort()
 
     // Call all close callbacks
     for (const callback of this.closeCallbacks) {
