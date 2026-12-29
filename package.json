@@ -7,7 +7,7 @@
   "scripts": {
     "test": "npm run test:unit && npm run test:typescript && npm run test:attw",
     "test:unit": "c8 --100 node --test",
-    "test:typescript": "tstyche",
+    "test:typescript": "tstyche --target \">=6.0 <8.0\"",
     "test:attw": "attw --pack .",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix"
