@@ -98,6 +98,30 @@ test('empty SSE id is emitted to clear Last-Event-ID', async (t) => {
   )
 })
 
+test('null SSE id is omitted', async (t) => {
+  const fastify = Fastify({ logger: false })
+
+  t.after(async () => {
+    await fastify.close()
+  })
+
+  await fastify.register(fastifySSE)
+
+  fastify.get('/events', { sse: true }, async (request, reply) => {
+    await reply.sse.send({ id: null, data: 'one' })
+  })
+
+  const response = await fastify.inject({
+    method: 'GET',
+    url: '/events',
+    headers: {
+      accept: 'text/event-stream'
+    }
+  })
+
+  assert.strictEqual(response.body, 'data: "one"\n\n')
+})
+
 test('string message support', async (t) => {
   const fastify = Fastify({ logger: false })
 
