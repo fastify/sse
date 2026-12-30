@@ -70,6 +70,34 @@ test('SSE message formatting', async (t) => {
   assert.ok(body.includes('retry: 1000'))
 })
 
+test('empty SSE id is emitted to clear Last-Event-ID', async (t) => {
+  const fastify = Fastify({ logger: false })
+
+  t.after(async () => {
+    await fastify.close()
+  })
+
+  await fastify.register(fastifySSE)
+
+  fastify.get('/events', { sse: true }, async (request, reply) => {
+    await reply.sse.send({ id: 'first', data: 'one' })
+    await reply.sse.send({ id: '', data: 'two' })
+  })
+
+  const response = await fastify.inject({
+    method: 'GET',
+    url: '/events',
+    headers: {
+      accept: 'text/event-stream'
+    }
+  })
+
+  assert.strictEqual(
+    response.body,
+    'id: first\ndata: "one"\n\nid: \ndata: "two"\n\n'
+  )
+})
+
 test('string message support', async (t) => {
   const fastify = Fastify({ logger: false })
 

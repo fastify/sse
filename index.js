@@ -265,7 +265,7 @@ function formatSSEMessage (message, serializer) {
     }
   } else {
     // SSEMessage object
-    if (message.id) {
+    if (message.id !== undefined) {
       payload += `id: ${toSingleLine(message.id)}\n`
     }
 
